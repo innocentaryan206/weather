@@ -1,0 +1,291 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened global primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function userExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'unit',
+          'alertsEnabled',
+          'alertIntervalHours',
+          'alertTriggers',
+          'lastNotifiedCondition',
+          'lastNotifiedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'unit',
+          'alertsEnabled',
+          'alertIntervalHours',
+          'alertTriggers',
+          'lastNotifiedCondition',
+          'lastNotifiedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() <= 100
+        && data.unit is string
+        && data.unit in ['C', 'F']
+        && data.alertsEnabled is bool
+        && data.alertIntervalHours is number
+        && data.alertIntervalHours >= 1
+        && data.alertIntervalHours <= 24
+        && data.alertTriggers is list
+        && data.alertTriggers.size() <= 6
+        && data.alertTriggers.hasOnly(['rain', 'storm', 'sunshine', 'snow', 'cloudy', 'temp_shift'])
+        && data.lastNotifiedCondition is string
+        && data.lastNotifiedCondition.size() <= 60
+        && data.lastNotifiedAt is number
+        && data.lastNotifiedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: SavedLocation
+    function isValidSavedLocation(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'name',
+          'region',
+          'country',
+          'lat',
+          'lon',
+          'isPrimary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'name',
+          'region',
+          'country',
+          'lat',
+          'lon',
+          'isPrimary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 100
+        && data.region is string
+        && data.region.size() <= 100
+        && data.country is string
+        && data.country.size() <= 80
+        && data.lat is number
+        && data.lat >= -90
+        && data.lat <= 90
+        && data.lon is number
+        && data.lon >= -180
+        && data.lon <= 180
+        && data.isPrimary is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WeatherAlertLog
+    function isValidWeatherAlertLog(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'locationName',
+          'category',
+          'title',
+          'body',
+          'temperatureC',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'locationName',
+          'category',
+          'title',
+          'body',
+          'temperatureC',
+          'createdAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.locationName is string
+        && data.locationName.size() >= 1
+        && data.locationName.size() <= 100
+        && data.category is string
+        && data.category in ['rain', 'storm', 'sunshine', 'snow', 'cloudy', 'temp_shift']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.body is string
+        && data.body.size() >= 1
+        && data.body.size() <= 320
+        && data.temperatureC is number
+        && data.temperatureC >= -100
+        && data.temperatureC <= 70
+        && data.createdAt is timestamp;
+    }
+
+    // Users collection: strict owner-only preferences & alert configuration
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update display preferences & alert triggers
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'unit',
+            'alertsEnabled',
+            'alertIntervalHours',
+            'alertTriggers',
+            'updatedAt'
+          ])
+          ||
+          // Action 2: Record latest delivered notification timestamp & condition
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastNotifiedCondition',
+            'lastNotifiedAt',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Saved locations subcollection (Master-gated on parent /users/{userId})
+      match /locations/{locationId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(locationId)
+          && (resource == null || existing().uid == request.auth.uid)
+          && userExists(userId);
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.uid == request.auth.uid
+          && userExists(userId);
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(locationId)
+          && isValidSavedLocation(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(locationId)
+          && isValidSavedLocation(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Toggle primary location status
+            incoming().diff(existing()).affectedKeys().hasOnly(['isPrimary', 'updatedAt'])
+            ||
+            // Action 2: Update location coordinates or labels
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'region', 'country', 'lat', 'lon', 'isPrimary', 'updatedAt'])
+          )
+          && userExists(userId);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(locationId)
+          && existing().uid == request.auth.uid
+          && userExists(userId);
+      }
+
+      // Alert history subcollection (immutable log entries, Master-gated on parent /users/{userId})
+      match /alertHistory/{alertId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(alertId)
+          && (resource == null || existing().uid == request.auth.uid)
+          && userExists(userId);
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.uid == request.auth.uid
+          && userExists(userId);
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(alertId)
+          && isValidWeatherAlertLog(incoming(), userId)
+          && incoming().createdAt == request.time
+          && userExists(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(alertId)
+          && existing().uid == request.auth.uid
+          && userExists(userId);
+      }
+    }
+  }
+}

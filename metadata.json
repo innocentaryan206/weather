@@ -1,0 +1,6 @@
+{
+  "name": "Stratos Weather",
+  "description": "Installable weather PWA with Firebase Google authentication, geolocation 5-day forecasts, live weather transition alerts, and 6-hour background Service Worker notifications.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
